@@ -1,5 +1,5 @@
 # Magisk Modules Repo Util
-
+~/scpi_psu_set.sh /dev/ttyUSB0 3.3 5.0
 This util is to build module repository for [MMRL](https://github.com/DerGoogler/MMRL)
 
 ## Getting Started
