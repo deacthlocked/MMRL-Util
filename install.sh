@@ -4,6 +4,213 @@ cat << 'EOF' | bash
 set -u
 
 HOSTAPD_IFACE="${HOSTAPD_IFACE:-wlan0}"
+AP_VIF="${AP_VIF:-ap0}"
+DNSMASQ_IFACE="${DNSMASQ_IFACE:-eth0}"
+UPLINK_IFACE="${UPLINK_IFACE:-}"
+CREATE_AP_VIF="${CREATE_AP_VIF:-0}"
+REMOVE_AP_VIF_ON_CLEANUP="${REMOVE_AP_VIF_ON_CLEANUP:-0}"
+AUTO_UNBLOCK_RFKILL="${AUTO_UNBLOCK_RFKILL:-0}"
+AUTO_BRING_UP="${AUTO_BRING_UP:-1}"
+AUTO_ASSIGN_IPV4="${AUTO_ASSIGN_IPV4:-0}"
+AUTO_ENABLE_IP_FORWARD="${AUTO_ENABLE_IP_FORWARD:-0}"
+AUTO_ENABLE_NAT="${AUTO_ENABLE_NAT:-0}"
+CLEANUP="${CLEANUP:-0}"
+EXPECTED_IPV4_CIDR="${EXPECTED_IPV4_CIDR:-}"
+FALLBACK_IPV4_CIDR="${FALLBACK_IPV4_CIDR:-192.168.50.1/24}"
+RESTORE_IP_FORWARD="${RESTORE_IP_FORWARD:-}"
+
+initial_ip_fwd="unknown"
+if [ -r /proc/sys/net/ipv4/ip_forward ]; then
+  initial_ip_fwd="$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo "unknown")"
+elif command -v sysctl >/dev/null 2>&1; then
+  initial_ip_fwd="$(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo "unknown")"
+fi
+
+resolved_uplink="$UPLINK_IFACE"
+if [ -z "$resolved_uplink" ] && command -v ip >/dev/null 2>&1; then
+  resolved_uplink="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+fi
+[ -n "$resolved_uplink" ] \vert{}\vert{} resolved_uplink="$DNSMASQ_IFACE"
+
+if [ "$CLEANUP" = "1" ]; then
+  echo "--- CLEANUP Mode ---"
+
+  if [ "$REMOVE_AP_VIF_ON_CLEANUP" = "1" ] && [ -n "$AP_VIF" ] && [ -e "/sys/class/net/$AP_VIF" ]; then
+    if command -v iw >/dev/null 2>&1 && iw dev "$AP_VIF" del 2>/dev/null; then
+      echo "Removed virtual interface $AP_VIF via iw"
+    elif command -v ip >/dev/null 2>&1 && ip link delete "$AP_VIF" 2>/dev/null; then
+      echo "Removed virtual interface $AP_VIF via ip link delete"
+    else
+      echo "Warn: failed to remove virtual interface $AP_VIF" >&2
+    fi
+  fi
+
+  target_cidrs=""
+  if [ -n "$EXPECTED_IPV4_CIDR" ]; then
+    target_cidrs="$EXPECTED_IPV4_CIDR"
+  elif command -v ip >/dev/null 2>&1 && [ -e "/sys/class/net/$DNSMASQ_IFACE" ]; then
+    target_cidrs="$(ip -4 -o addr show dev "$DNSMASQ_IFACE" 2>/dev/null | awk '{print $4}')"
+  fi
+
+  src_subnet=""
+  if [ -n "$target_cidrs" ] && command -v ip >/dev/null 2>&1; then
+    first_cidr="$(printf '\%s\n' "$target_cidrs" | head -n1)"
+    src_subnet="$(ip -4 route show dev "$DNSMASQ_IFACE" 2>/dev/null | awk -v cidr="$first_cidr" '$1 ~ /\// {print $1; exit}')"
+    [ -n "$src_subnet" ] \vert{}\vert{} src_subnet="$first_cidr"
+  fi
+
+  if command -v iptables >/dev/null 2>&1; then
+    if [ -n "$src_subnet" ]; then
+      del_args=(-t nat -D POSTROUTING -s "$src_subnet" -o "$resolved_uplink" -j MASQUERADE)
+      nat_desc="-s $src_subnet -o$resolved_uplink -j MASQUERADE"
+    else
+      del_args=(-t nat -D POSTROUTING -o "$resolved_uplink" -j MASQUERADE)
+      nat_desc="-o $resolved_uplink -j MASQUERADE"
+    fi
+    if iptables "${del_args[@]}" >/dev/null 2>&1; then
+      echo "Removed iptables NAT rule ($nat_desc)"
+    else
+      echo "Skip: iptables NAT rule not present ($nat_desc)"
+    fi
+  else
+    echo "Warn: iptables not found; skipping NAT cleanup" >&2
+  fi
+
+  if [ -n "$target_cidrs" ] && command -v ip >/dev/null 2>&1 && [ -e "/sys/class/net/$DNSMASQ_IFACE" ]; then
+    for cidr in $target_cidrs; do
+      if ip addr del "$cidr" dev "$DNSMASQ_IFACE" 2>/dev/null; then
+        echo "Removed IPv4 $cidr from$DNSMASQ_IFACE"
+      else
+        echo "Skip: IPv4 $cidr not present or failed to remove on$DNSMASQ_IFACE"
+      fi
+    done
+  fi
+
+  restore_val="${RESTORE_IP_FORWARD:-$initial_ip_fwd}"
+  if [ "$restore_val" = "0" ] \vert{}\vert{} [ "$restore_val" = "1" ]; then
+    if command -v sysctl >/dev/null 2>&1 && sysctl -w "net.ipv4.ip_forward=$restore_val" >/dev/null 2>&1; then
+      echo "Restored net.ipv4.ip_forward=$restore_val via sysctl"
+    elif [ -w /proc/sys/net/ipv4/ip_forward ] && printf '%s\n' "$restore_val" > /proc/sys/net/ipv4/ip_forward 2>/dev/null; then
+      echo "Restored net.ipv4.ip_forward=$restore_val via /proc/sys"
+    else
+      echo "Warn: failed to restore net.ipv4.ip_forward=$restore_val" >&2
+    fi
+  else
+    echo "Skip: no valid net.ipv4.ip_forward restore value (initial=$initial_ip_fwd)"
+  fi
+
+  exit 0
+fi
+
+mkdir -p /root/nh_configs
+
+for cfg in hostapd-karma.conf hostapd-mana.conf dnsmasq-dhcpd.conf; do
+  src="/etc/mana-toolkit/$cfg"
+  dst="/root/nh_configs/$cfg"
+  if [ ! -e "$src" ]; then
+    echo "Warning: $src does not exist yet (creating symlink anyway)" >&2
+  fi
+  ln -sf "$src" "$dst"
+done
+
+echo "--- Config Syntax Validation ---"
+for hcfg in /root/nh_configs/hostapd-karma.conf /root/nh_configs/hostapd-mana.conf; do
+  if [ ! -e "$hcfg" ]; then
+    echo "Skip $hcfg: target missing" >&2
+  elif command -v hostapd >/dev/null 2>&1; then
+    if hostapd -t "$hcfg" >/dev/null 2>&1; then
+      echo "OK: $hcfg syntax valid"
+    else
+      echo "FAIL: $hcfg syntax check failed" >&2
+      hostapd -t "$hcfg" 2>&1 | sed 's/^/  /' >&2
+    fi
+  else
+    echo "Skip $hcfg: hostapd not found in PATH" >&2
+  fi
+done
+
+echo "--- rfkill Check for $HOSTAPD_IFACE ---"
+phy_name="$(cat "/sys/class/net/$HOSTAPD_IFACE/phy80211/name" 2>/dev/null || true)"
+rfkill_checked=0
+
+if command -v rfkill >/dev/null 2>&1; then
+  rfkill_out="$(rfkill list 2>/dev/null || true)"
+  if [ -n "$rfkill_out" ]; then
+    rfkill_checked=1
+    matched_block="$(printf '\%s\n' "$rfkill_out" | awk -v phy="$phy_name" '
+      /^[0-9]+:/ {
+        if (cur != "" && match_found) print cur
+        cur = $0
+        match_found = (phy != "" && index($0, phy) > 0) || ($0 ~ /Wireless LAN|phy[0-9]+/)
+        next
+      }
+      cur != "" {
+        cur = cur "\n" $0
+      }
+      END {
+        if (cur != "" && match_found) print cur
+      }
+    ')"
+    [ -n "$matched_block" ] \vert{}\vert{} matched_block="$rfkill_out"
+
+    soft_blocked="$(printf '\%s\n' "$matched_block" | awk -F': ' '/Soft blocked:/{print $2}' | grep -c 'yes' || true)"
+    hard_blocked="$(printf '\%s\n' "$matched_block" | awk -F': ' '/Hard blocked:/{print $2}' | grep -c 'yes' || true)"
+
+    if [ "$hard_blocked" -gt 0 ]; then
+      echo "Warn: rfkill HARD block active for $HOSTAPD_IFACE (hardware switch/key; cannot unblock in software)" >&2
+    fi
+    if [ "$soft_blocked" -gt 0 ]; then
+      echo "Warn: rfkill SOFT block active for $HOSTAPD_IFACE" >&2
+      if [ "$AUTO_UNBLOCK_RFKILL" = "1" ]; then
+        rfkill_ids="$(printf '\%s\n' "$matched_block" | awk -F: '/^[0-9]+:/{print $1}')"
+        unblocked_any=0
+        for rid in $rfkill_ids; do
+          if rfkill unblock "$rid" 2>/dev/null; then
+            echo "Unblocked rfkill id $rid for$HOSTAPD_IFACE"
+            unblocked_any=1
+          fi
+        done
+        if [ "$unblocked_any" -eq 0 ] && rfkill unblock wifi 2>/dev/null; then
+          echo "Unblocked rfkill wifi for $HOSTAPD_IFACE"
+        fi
+      else
+        echo "Info: set AUTO_UNBLOCK_RFKILL=1 to unblock soft-blocked rfkill devices"
+      fi
+    elif [ "$hard_blocked" -eq 0 ]; then
+      echo "OK: rfkill unblocked for $HOSTAPD_IFACE"
+    fi
+  fi
+fi
+
+if [ "$rfkill_checked" -eq 0 ]; then
+  sys_soft=0
+  sys_hard=0
+  sys_ids=""
+  for rdir in /sys/class/rfkill/rfkill*; do
+    [ -d "$rdir" ] || continue
+    rtype="$(cat "$rdir/type" 2>/dev/null || true)"
+    [ "$rtype" = "wlan" ] || continue
+    rfkill_checked=1
+    rid="${rdir##*/rfkill}"
+    sval="$(cat "$rdir/soft" 2>/dev/null || echo "0")"
+    hval="$(cat "$rdir/hard" 2>/dev/null || echo "0")"
+    [ "$sval" = "1" ] && sys_soft=$((sys_soft + 1)) && sys_ids="$sys_ids$rid"
+    [ "$hval" = "1" ] && sys_hard=$((sys_hard + 1))
+  done
+
+  if [ "$rfkill_checked" -eq 0 ]; then
+    echo "Skip: no rfkill utility or /sys/class/rfkill wlan entries found"
+  else
+    [ "$sys_hard" -gt 0 ] && echo "Warn: /sys/class/rfkill HARD block active for wlan ($HOSTAPD_IFACE)" >&2
+    if [ "$sys_soft" -gt 0 ]; then
+      echo "Warn: /sys/class/rfkill SOFT block active for wlan ($HOSTAPD_IFACE)" >&2
+      if [ "$AUTO_UNBLOCK_RFKILL" = "1" ]; then
+        for rid in $sys_ids; do
+          if [ -w "/"
+cat << 'EOF' | bash
+set -u
+
+HOSTAPD_IFACE="${HOSTAPD_IFACE:-wlan0}"
 DNSMASQ_IFACE="${DNSMASQ_IFACE:-eth0}"
 UPLINK_IFACE="${UPLINK_IFACE:-}"
 AUTO_UNBLOCK_RFKILL="${AUTO_UNBLOCK_RFKILL:-0}"
